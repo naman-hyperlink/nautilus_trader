@@ -53,8 +53,8 @@ use super::{
     l2::CompactBook,
     messages::{
         CandleData, ExecutionReport, HyperliquidWsMessage, HyperliquidWsRequest, NautilusWsMessage,
-        PostRequest, SubscriptionRequest, WsActiveAssetCtxData, WsAllDexsAssetCtxsData,
-        WsCompactBookData, WsMessageHeader, WsUserEventData,
+        PostRequest, SignedSubscribeRequest, SubscriptionRequest, WsActiveAssetCtxData,
+        WsAllDexsAssetCtxsData, WsCompactBookData, WsMessageHeader, WsUserEventData,
     },
     parse::{
         parse_ws_asset_context, parse_ws_candle, parse_ws_fill_report, parse_ws_open_interest,
@@ -72,6 +72,7 @@ use crate::{
         HyperliquidAllDexsAssetCtxs, HyperliquidAllMids, HyperliquidDexAssetCtx,
         HyperliquidImpactPrices,
     },
+    http::client::HyperliquidRawHttpClient,
 };
 
 const HEARTBEAT_MESSAGE: &str = r#"{"method":"ping"}"#;
@@ -274,6 +275,7 @@ pub(super) struct FeedHandler {
     processed_trade_ids: FifoCache<u64, 10_000>,
     processed_public_trade_ids: FifoCache<(Ustr, u64), 10_000>,
     asset_context_caches: AssetContextCaches,
+    subscription_signer: Option<HyperliquidRawHttpClient>,
 }
 
 impl FeedHandler {
@@ -330,7 +332,17 @@ impl FeedHandler {
             processed_trade_ids: FifoCache::new(),
             processed_public_trade_ids: FifoCache::new(),
             asset_context_caches: AssetContextCaches::default(),
+            subscription_signer: None,
         }
+    }
+
+    /// Signs every subscribe request with the given client, as HyperLink requires.
+    pub(super) fn with_subscription_signer(
+        mut self,
+        subscription_signer: Option<HyperliquidRawHttpClient>,
+    ) -> Self {
+        self.subscription_signer = subscription_signer;
+        self
     }
 
     /// Send a message to the output channel.
@@ -343,6 +355,23 @@ impl FeedHandler {
     /// Check if the handler has received a stop signal.
     pub(super) fn is_stopped(&self) -> bool {
         self.signal.load(Ordering::Relaxed)
+    }
+
+    fn serialize_subscribe(&self, request: &HyperliquidWsRequest) -> anyhow::Result<String> {
+        let (Some(signer), HyperliquidWsRequest::Subscribe { subscription }) =
+            (&self.subscription_signer, request)
+        else {
+            return Ok(serde_json::to_string(request)?);
+        };
+
+        // Signing at send time gives each reconnect replay a fresh nonce
+        let signed = signer.sign_l1_payload(subscription, None)?;
+        Ok(serde_json::to_string(&SignedSubscribeRequest {
+            method: "subscribe",
+            subscription: signed.action,
+            signature: signed.signature,
+            nonce: signed.nonce,
+        })?)
     }
 
     async fn send_with_retry(&self, payload: String) -> anyhow::Result<()> {
@@ -884,7 +913,7 @@ impl FeedHandler {
 
             self.all_mids_data_types.apply(&subscription, true);
             let request = HyperliquidWsRequest::Subscribe { subscription };
-            match serde_json::to_string(&request) {
+            match self.serialize_subscribe(&request) {
                 Ok(payload) => {
                     log::debug!("Sending subscribe payload ({} bytes)", payload.len());
                     let compact = self.prepare_compact_request(&request);
@@ -1020,6 +1049,12 @@ impl FeedHandler {
                 result.push(NautilusWsMessage::ClearinghouseState(
                     data.clearinghouse_state,
                 ));
+            }
+            HyperliquidWsMessage::AllDexsClearinghouseState { data } => {
+                match data.into_default_dex_state() {
+                    Some(state) => result.push(NautilusWsMessage::ClearinghouseState(state)),
+                    None => log::warn!("All dexs clearinghouse state has no default dex state"),
+                }
             }
             HyperliquidWsMessage::SpotState { data } => {
                 result.push(NautilusWsMessage::SpotState(data.spot_state));
@@ -2081,6 +2116,12 @@ pub(super) fn subscription_to_key(sub: &SubscriptionRequest) -> String {
                 HyperliquidWsChannel::ClearinghouseState.as_str()
             )
         }
+        SubscriptionRequest::AllDexsClearinghouseState { user } => {
+            format!(
+                "{}:{user}",
+                HyperliquidWsChannel::AllDexsClearinghouseState.as_str()
+            )
+        }
         SubscriptionRequest::SpotState {
             user,
             is_portfolio_margin,
@@ -2239,10 +2280,13 @@ pub(super) mod tests {
                 HYPERLIQUID_VENUE, HYPERLIQUID_WS_MESSAGES_PER_MINUTE,
                 HYPERLIQUID_WS_SUBSCRIPTIONS_MAX,
             },
-            enums::{HyperliquidFillDirection, HyperliquidSide},
+            enums::{HyperliquidEnvironment, HyperliquidFillDirection, HyperliquidSide},
         },
         data_types::{HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest},
-        http::parse::{create_instrument_from_def, parse_outcome_instruments},
+        http::{
+            client::HyperliquidRawHttpClient,
+            parse::{create_instrument_from_def, parse_outcome_instruments},
+        },
         websocket::book::BookStreamOptions,
     };
 
@@ -2474,6 +2518,42 @@ pub(super) mod tests {
         );
         handler.instruments.insert(Ustr::from("BTC"), btc_perp());
         handler
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn subscribe_is_signed_only_with_a_subscription_signer() {
+        let request = HyperliquidWsRequest::Subscribe {
+            subscription: SubscriptionRequest::OrderUpdates {
+                user: "0xabc".to_string(),
+            },
+        };
+        let signer = HyperliquidRawHttpClient::from_credentials(
+            "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+            None,
+            HyperliquidEnvironment::Mainnet,
+            10,
+            None,
+        )
+        .unwrap();
+
+        let unsigned = compact_handler().serialize_subscribe(&request).unwrap();
+        let signed: serde_json::Value = serde_json::from_str(
+            &compact_handler()
+                .with_subscription_signer(Some(signer))
+                .serialize_subscribe(&request)
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(unsigned, serde_json::to_string(&request).unwrap());
+        assert_eq!(signed["method"], "subscribe");
+        assert_eq!(
+            signed["subscription"],
+            json!({"type": "orderUpdates", "user": "0xabc"})
+        );
+        assert!(signed["signature"]["r"].is_string());
+        assert!(signed["nonce"].is_u64());
     }
 
     #[rstest]

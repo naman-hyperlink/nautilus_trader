@@ -42,6 +42,11 @@ pub const HYPERLIQUID_TESTNET_WS_URL: &str = "wss://api.hyperliquid-testnet.xyz/
 pub const HYPERLIQUID_TESTNET_INFO_URL: &str = "https://api.hyperliquid-testnet.xyz/info";
 pub const HYPERLIQUID_TESTNET_EXCHANGE_URL: &str = "https://api.hyperliquid-testnet.xyz/exchange";
 
+/// HyperLink prime broker WebSocket URL for user streams and signed posts.
+pub const HYPERLINK_WS_URL: &str = "wss://api.hyperlink.xyz/ws";
+/// HyperLink prime broker URL for signed actions and private reads.
+pub const HYPERLINK_EXCHANGE_URL: &str = "https://api.hyperlink.xyz/exchange";
+
 pub(crate) const HYPERLIQUID_REST_WEIGHT_PER_MINUTE: u32 = 1_200;
 pub(crate) const HYPERLIQUID_WS_MESSAGES_PER_MINUTE: u32 = 2_000;
 pub(crate) const HYPERLIQUID_WS_CONNECTIONS_MAX: usize = 10;

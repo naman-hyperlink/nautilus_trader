@@ -224,6 +224,23 @@ pub struct InfoRequest {
 }
 
 impl InfoRequest {
+    /// Returns `true` if the request reads a user's account state.
+    pub(crate) fn is_user_query(&self) -> bool {
+        match self.params {
+            InfoRequestParams::UserFills(_)
+            | InfoRequestParams::OrderStatus(_)
+            | InfoRequestParams::OrderStatusByCloid(_)
+            | InfoRequestParams::OpenOrders(_)
+            | InfoRequestParams::ClearinghouseState(_)
+            | InfoRequestParams::SpotClearinghouseState(_) => true,
+            InfoRequestParams::L2Book(_)
+            | InfoRequestParams::RecentTrades(_)
+            | InfoRequestParams::CandleSnapshot(_)
+            | InfoRequestParams::FundingHistory(_)
+            | InfoRequestParams::None => false,
+        }
+    }
+
     /// Creates a request to get metadata about available markets.
     pub fn meta() -> Self {
         Self {

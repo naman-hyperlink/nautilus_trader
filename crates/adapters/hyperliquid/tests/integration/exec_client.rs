@@ -91,8 +91,8 @@ use nautilus_model::{
         PositionSide, TimeInForce, TriggerType,
     },
     events::{
-        AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
-        OrderPendingCancel, OrderSubmitted, OrderUpdated, PositionEvent,
+        AccountState, OrderAccepted, OrderDeniedReason, OrderEventAny, OrderEventType, OrderFilled,
+        OrderInitialized, OrderPendingCancel, OrderSubmitted, OrderUpdated, PositionEvent,
         order::spec::OrderFilledSpec,
     },
     identifiers::{
@@ -126,6 +126,8 @@ struct TestServerState {
     ws_connections: Arc<AtomicUsize>,
     reject_ws_connections: Arc<std::sync::atomic::AtomicBool>,
     ws_subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    ws_subscribe_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    hyperlink_queries: Arc<tokio::sync::Mutex<Vec<Value>>>,
     last_exchange_action: Arc<tokio::sync::Mutex<Option<Value>>>,
     scheduled_cancel_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     reject_next_order: Arc<std::sync::atomic::AtomicBool>,
@@ -205,6 +207,8 @@ impl Default for TestServerState {
             ws_connections: Arc::new(AtomicUsize::new(0)),
             reject_ws_connections: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ws_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            ws_subscribe_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            hyperlink_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             last_exchange_action: Arc::new(tokio::sync::Mutex::new(None)),
             scheduled_cancel_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             reject_next_order: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -384,11 +388,15 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
             .into_response();
     };
 
+    state.info_requests.lock().await.push(request_body.clone());
+    info_response(state, request_body).await
+}
+
+async fn info_response(state: TestServerState, request_body: Value) -> Response {
     let request_type = request_body
         .get("type")
         .and_then(|t| t.as_str())
         .unwrap_or("");
-    state.info_requests.lock().await.push(request_body.clone());
     if state.reject_info_requests.load(Ordering::Relaxed) {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
@@ -607,6 +615,27 @@ async fn handle_exchange(
     State(state): State<TestServerState>,
     body: axum::body::Bytes,
 ) -> Response {
+    // HyperLink answers account reads as signed exchange queries, in Hyperliquid's shapes
+    if let Ok(request) = serde_json::from_slice::<Value>(&body)
+        && let Some(query_type) = request["action"]["type"].as_str()
+        && let Some(info_type) = match query_type {
+            "userHistoricalOrders" => Some("historicalOrders"),
+            "clearinghouseState"
+            | "spotClearinghouseState"
+            | "openOrders"
+            | "frontendOpenOrders"
+            | "orderStatus"
+            | "userFills"
+            | "userFees" => Some(query_type),
+            _ => None,
+        }
+    {
+        let mut query = request["action"].clone();
+        query["type"] = json!(info_type);
+        state.hyperlink_queries.lock().await.push(request);
+        return info_response(state, query).await;
+    }
+
     // Increment the counter and release the lock immediately so an
     // arbitrarily long pause inside this handler (see `pause_next_exchange`)
     // does not block tests that read the counter.
@@ -1007,6 +1036,11 @@ async fn send_ws_subscription_response(
         .lock()
         .await
         .push(payload["subscription"].clone());
+    state
+        .ws_subscribe_requests
+        .lock()
+        .await
+        .push(payload.clone());
 
     if !state.ack_subscriptions.load(Ordering::Relaxed) {
         return true;
@@ -11299,6 +11333,113 @@ async fn test_submit_order_quote_quantity_zero_converted_size_emits_denied() {
         "VALIDATION_FAILED: Quote-denominated quantity 0.1 converts to a zero base size at the instrument size precision"
     );
     assert_eq!(*exchange_count.lock().await, 0);
+
+    client.disconnect().await.unwrap();
+}
+
+fn create_test_hyperlink_exec_config(addr: SocketAddr) -> HyperliquidExecutionClientConfig {
+    HyperliquidExecutionClientConfig {
+        use_hyperlink: true,
+        ..create_test_exec_config(addr)
+    }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_hyperlink_connect_signs_account_queries_and_subscriptions() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) =
+        create_test_execution_client_from_config(create_test_hyperlink_exec_config(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { state.ws_subscribe_requests.lock().await.len() == 4 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let queries = state.hyperlink_queries.lock().await.clone();
+    let query_types: HashSet<&str> = queries
+        .iter()
+        .filter_map(|query| query["action"]["type"].as_str())
+        .collect();
+    assert!(query_types.contains("clearinghouseState"));
+    assert!(query_types.contains("spotClearinghouseState"));
+    for query in &queries {
+        assert!(query["signature"]["r"].is_string(), "unsigned: {query}");
+        assert!(query["nonce"].is_u64(), "missing nonce: {query}");
+    }
+    let info_requests = state.info_requests.lock().await.clone();
+    assert!(
+        info_requests
+            .iter()
+            .all(|request| request.get("user").is_none()),
+        "account read reached the info endpoint: {info_requests:?}",
+    );
+
+    let subscribe_requests = state.ws_subscribe_requests.lock().await.clone();
+    let subscription_types: HashSet<&str> = subscribe_requests
+        .iter()
+        .filter_map(|request| request["subscription"]["type"].as_str())
+        .collect();
+    assert_eq!(
+        subscription_types,
+        HashSet::from([
+            "orderUpdates",
+            "userEvents",
+            "allDexsClearinghouseState",
+            "spotState",
+        ]),
+    );
+    for request in &subscribe_requests {
+        assert!(request["signature"]["r"].is_string(), "unsigned: {request}");
+        assert!(request["nonce"].is_u64(), "missing nonce: {request}");
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_hyperlink_submit_trigger_order_emits_denied() {
+    let state = TestServerState::default();
+    let exchange_count = state.exchange_request_count.clone();
+    let addr = start_mock_server(state).await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client_from_config(create_test_hyperlink_exec_config(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let exchange_count_before = *exchange_count.lock().await;
+    let order = OrderTestBuilder::new(OrderType::StopMarket)
+        .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+        .client_order_id(ClientOrderId::from("O-HYPERLINK-STOP"))
+        .quantity(Quantity::from("0.0001"))
+        .trigger_price(Price::from("56000.0"))
+        .trigger_type(TriggerType::LastPrice)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    client.submit_order(make_submit_cmd(&order)).unwrap();
+
+    let events = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, order.client_order_id());
+    assert_eq!(
+        events[0].1,
+        OrderDeniedReason::UnsupportedOrderType {
+            order_type: OrderType::StopMarket,
+        }
+        .to_string(),
+    );
+    assert_eq!(*exchange_count.lock().await, exchange_count_before);
 
     client.disconnect().await.unwrap();
 }

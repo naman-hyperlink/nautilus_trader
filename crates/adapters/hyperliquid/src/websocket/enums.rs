@@ -82,6 +82,8 @@ pub enum HyperliquidWsChannel {
     Error,
     #[serde(rename = "clearinghouseState")]
     ClearinghouseState,
+    #[serde(rename = "allDexsClearinghouseState")]
+    AllDexsClearinghouseState,
     #[serde(rename = "spotState")]
     SpotState,
 }
@@ -115,6 +117,7 @@ impl HyperliquidWsChannel {
             Self::Pong => "pong",
             Self::Error => "error",
             Self::ClearinghouseState => "clearinghouseState",
+            Self::AllDexsClearinghouseState => "allDexsClearinghouseState",
             Self::SpotState => "spotState",
         }
     }
@@ -239,7 +242,7 @@ mod tests {
     #[rstest]
     fn test_enum_iter() {
         let channels: Vec<HyperliquidWsChannel> = HyperliquidWsChannel::iter().collect();
-        assert_eq!(channels.len(), 26);
+        assert_eq!(channels.len(), 27);
         assert!(channels.contains(&HyperliquidWsChannel::Trades));
         assert!(channels.contains(&HyperliquidWsChannel::L2Book));
         assert!(channels.contains(&HyperliquidWsChannel::L2));
@@ -249,6 +252,7 @@ mod tests {
         assert!(channels.contains(&HyperliquidWsChannel::AllDexsAssetCtxs));
         assert!(channels.contains(&HyperliquidWsChannel::Notification));
         assert!(channels.contains(&HyperliquidWsChannel::ClearinghouseState));
+        assert!(channels.contains(&HyperliquidWsChannel::AllDexsClearinghouseState));
         assert!(channels.contains(&HyperliquidWsChannel::SpotState));
     }
 

@@ -50,8 +50,8 @@ use crate::{
         parse::is_false_or_none,
     },
     http::models::{
-        ClearinghouseState, HyperliquidExchangeAction, HyperliquidExchangeRequest, LeverageInfo,
-        SpotClearinghouseState,
+        ClearinghouseState, HyperliquidExchangeAction, HyperliquidExchangeRequest,
+        HyperliquidSignature, LeverageInfo, SpotClearinghouseState,
     },
 };
 
@@ -79,6 +79,15 @@ pub enum HyperliquidWsRequest {
     },
     /// Ping for keepalive.
     Ping,
+}
+
+/// Subscribe request carrying the L1 signature HyperLink requires.
+#[derive(Debug, Serialize)]
+pub(crate) struct SignedSubscribeRequest<'a> {
+    pub(crate) method: &'static str,
+    pub(crate) subscription: &'a SubscriptionRequest,
+    pub(crate) signature: HyperliquidSignature,
+    pub(crate) nonce: u64,
 }
 
 /// Represents subscription request types for WebSocket feeds.
@@ -152,6 +161,8 @@ pub enum SubscriptionRequest {
     Bbo { coin: Ustr },
     /// Default perp dex account state.
     ClearinghouseState { user: String },
+    /// Perp account state for every dex, the only perp state stream HyperLink offers.
+    AllDexsClearinghouseState { user: String },
     /// Spot balances and holds.
     SpotState {
         user: String,
@@ -423,6 +434,8 @@ pub enum HyperliquidWsMessage {
     Pong,
     /// Default perp dex account state.
     ClearinghouseState { data: WsClearinghouseState },
+    /// Perp account state for every dex.
+    AllDexsClearinghouseState { data: WsAllDexsClearinghouseState },
     /// Spot balances and holds.
     SpotState { data: WsSpotState },
 }
@@ -473,6 +486,40 @@ struct WsCompactBookMessage {
 pub struct WsClearinghouseState {
     #[serde(deserialize_with = "deserialize_clearinghouse_state")]
     pub clearinghouse_state: ClearinghouseState,
+}
+
+/// Perp account snapshots for every dex, keyed by dex name (empty for the default dex).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsAllDexsClearinghouseState {
+    #[serde(deserialize_with = "deserialize_dex_clearinghouse_states")]
+    pub clearinghouse_states: Vec<(String, ClearinghouseState)>,
+}
+
+impl WsAllDexsClearinghouseState {
+    /// Consumes the snapshot and returns the default perp dex state, if present.
+    #[must_use]
+    pub fn into_default_dex_state(self) -> Option<ClearinghouseState> {
+        self.clearinghouse_states
+            .into_iter()
+            .find_map(|(dex, state)| dex.is_empty().then_some(state))
+    }
+}
+
+fn deserialize_dex_clearinghouse_states<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, ClearinghouseState)>, D::Error> {
+    #[derive(Deserialize)]
+    struct DexState(
+        String,
+        #[serde(deserialize_with = "deserialize_clearinghouse_state")] ClearinghouseState,
+    );
+
+    let states = Vec::<DexState>::deserialize(deserializer)?;
+    Ok(states
+        .into_iter()
+        .map(|DexState(dex, state)| (dex, state))
+        .collect())
 }
 
 fn deserialize_clearinghouse_state<'de, D: Deserializer<'de>>(
@@ -1255,6 +1302,47 @@ mod tests {
     fn compact_l2_rejects_unusable_payloads(#[case] payload: &str) {
         let frame = format!(r#"{{"channel":"l2","data":{payload}}}"#);
         assert!(decode_ws_message(&frame).is_err());
+    }
+
+    #[rstest]
+    fn test_all_dexs_clearinghouse_state_yields_default_dex_state() {
+        let frame: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/ws_account_states.json")).unwrap();
+        let state = frame["perp"]["data"]["clearinghouseState"].clone();
+        let mut builder_state = state.clone();
+        builder_state["withdrawable"] = serde_json::json!("1.0");
+        let message = serde_json::json!({
+            "channel": "allDexsClearinghouseState",
+            "data": {
+                "user": "0xabc",
+                "clearinghouseStates": [["xyz", builder_state], ["", state]],
+            },
+        });
+
+        let message = decode_ws_message(&message.to_string()).unwrap();
+
+        let HyperliquidWsMessage::AllDexsClearinghouseState { data } = message else {
+            panic!("expected all dexs clearinghouse state");
+        };
+        let expected: ClearinghouseState =
+            serde_json::from_value(frame["perp"]["data"]["clearinghouseState"].clone()).unwrap();
+        let state = data.into_default_dex_state().unwrap();
+
+        assert_eq!(state.withdrawable, expected.withdrawable);
+        assert_eq!(
+            state.cross_margin_summary.unwrap().account_value,
+            expected.cross_margin_summary.unwrap().account_value
+        );
+    }
+
+    #[rstest]
+    fn test_all_dexs_clearinghouse_state_rejects_incomplete_state() {
+        let message = serde_json::json!({
+            "channel": "allDexsClearinghouseState",
+            "data": {"user": "0xabc", "clearinghouseStates": [["", {"assetPositions": []}]]},
+        });
+
+        assert!(decode_ws_message(&message.to_string()).is_err());
     }
 
     #[rstest]
