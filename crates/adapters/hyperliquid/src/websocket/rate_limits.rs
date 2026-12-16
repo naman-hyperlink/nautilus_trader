@@ -216,6 +216,7 @@ fn subscription_user(subscription: &SubscriptionRequest) -> Option<&str> {
         SubscriptionRequest::Notification { user }
         | SubscriptionRequest::WebData2 { user }
         | SubscriptionRequest::ClearinghouseState { user }
+        | SubscriptionRequest::AllDexsClearinghouseState { user }
         | SubscriptionRequest::SpotState { user, .. }
         | SubscriptionRequest::OrderUpdates { user }
         | SubscriptionRequest::UserEvents { user }

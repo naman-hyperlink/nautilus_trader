@@ -78,7 +78,7 @@ use crate::{
     },
     config::HyperliquidBookFeed,
     http::{
-        client::HyperliquidHttpClient,
+        client::{HyperliquidHttpClient, HyperliquidRawHttpClient},
         error::{Error as HyperliquidError, Result as HyperliquidResult},
         models::{
             HyperliquidExchangeAction, HyperliquidExchangeCancelByCloidRequest,
@@ -166,6 +166,7 @@ pub struct HyperliquidWebSocketClient {
     proxy_url: Option<SecretString>,
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
+    subscription_signer: Option<HyperliquidRawHttpClient>,
 }
 
 impl Clone for HyperliquidWebSocketClient {
@@ -203,6 +204,7 @@ impl Clone for HyperliquidWebSocketClient {
             proxy_url: self.proxy_url.clone(),
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
+            subscription_signer: self.subscription_signer.clone(),
         }
     }
 }
@@ -281,6 +283,7 @@ impl HyperliquidWebSocketClient {
             proxy_url: proxy_url.map(SecretString::from),
             socket_sink: None,
             socket_control: None,
+            subscription_signer: None,
         }
     }
 
@@ -295,6 +298,13 @@ impl HyperliquidWebSocketClient {
     #[must_use]
     pub(crate) fn with_socket_control(mut self, control: SocketControl) -> Self {
         self.socket_control = Some(control);
+        self
+    }
+
+    /// Signs every subscribe request with the given client, as HyperLink requires.
+    #[must_use]
+    pub(crate) fn with_subscription_signer(mut self, signer: HyperliquidRawHttpClient) -> Self {
+        self.subscription_signer = Some(signer);
         self
     }
 
@@ -449,6 +459,7 @@ impl HyperliquidWebSocketClient {
         let rate_limits = Arc::clone(&self.rate_limits);
         let client_id = self.client_id;
         let connection_permit = Arc::clone(&self.connection_permit);
+        let subscription_signer = self.subscription_signer.clone();
 
         if let Err(e) = self.task_handle.spawn(async move {
             let mut handler = FeedHandler::new(
@@ -462,7 +473,8 @@ impl HyperliquidWebSocketClient {
                 post_router,
                 Arc::clone(&rate_limits),
                 client_id,
-            );
+            )
+            .with_subscription_signer(subscription_signer);
 
             let resubscribe_all = || {
                 let topics = subscriptions.all_topics();
@@ -2036,23 +2048,28 @@ impl HyperliquidWebSocketClient {
     }
 
     /// Subscribes to perp account state and spot balances for a user address.
+    ///
+    /// With `all_dexs`, perp state streams on `allDexsClearinghouseState`, the only perp
+    /// state channel HyperLink offers, and only the default dex state is emitted.
     pub(crate) async fn subscribe_account_state(
         &self,
         user: &str,
         is_portfolio_margin: bool,
+        all_dexs: bool,
     ) -> anyhow::Result<()> {
         let cmd_tx = self.cmd_tx.read().await;
-        self.send_subscription(
-            &cmd_tx,
-            SubscriptionRequest::ClearinghouseState {
-                user: user.to_string(),
-            },
-        )?;
+        let user = user.to_string();
+        let perp_subscription = if all_dexs {
+            SubscriptionRequest::AllDexsClearinghouseState { user: user.clone() }
+        } else {
+            SubscriptionRequest::ClearinghouseState { user: user.clone() }
+        };
+        self.send_subscription(&cmd_tx, perp_subscription)?;
 
         self.send_subscription(
             &cmd_tx,
             SubscriptionRequest::SpotState {
-                user: user.to_string(),
+                user,
                 is_portfolio_margin,
             },
         )?;
@@ -2929,6 +2946,11 @@ fn subscription_from_topic(topic: &str) -> anyhow::Result<SubscriptionRequest> {
         HyperliquidWsChannel::ClearinghouseState => Ok(SubscriptionRequest::ClearinghouseState {
             user: rest.context("Missing user")?.to_string(),
         }),
+        HyperliquidWsChannel::AllDexsClearinghouseState => {
+            Ok(SubscriptionRequest::AllDexsClearinghouseState {
+                user: rest.context("Missing user")?.to_string(),
+            })
+        }
         HyperliquidWsChannel::SpotState => {
             let (user, is_portfolio_margin) = rest
                 .context("Missing spot state params")?
@@ -3579,6 +3601,7 @@ pub(crate) mod tests {
     #[case(SubscriptionRequest::OrderUpdates { user: "0x123".to_string() }, "orderUpdates:0x123")]
     #[case(SubscriptionRequest::UserEvents { user: "0xabc".to_string() }, "userEvents:0xabc")]
     #[case(SubscriptionRequest::ClearinghouseState { user: "0xabc".to_string() }, "clearinghouseState:0xabc")]
+    #[case(SubscriptionRequest::AllDexsClearinghouseState { user: "0xabc".to_string() }, "allDexsClearinghouseState:0xabc")]
     #[case(SubscriptionRequest::SpotState { user: "0xabc".to_string(), is_portfolio_margin: false }, "spotState:0xabc:false")]
     #[case(SubscriptionRequest::SpotState { user: "0xabc".to_string(), is_portfolio_margin: true }, "spotState:0xabc:true")]
     fn test_subscription_topic_generation(
@@ -3605,6 +3628,7 @@ pub(crate) mod tests {
     #[case(SubscriptionRequest::Candle { coin: "SOL".into(), interval: HyperliquidBarInterval::OneHour })]
     #[case(SubscriptionRequest::OrderUpdates { user: "0x123".to_string() })]
     #[case(SubscriptionRequest::ClearinghouseState { user: "0x123".to_string() })]
+    #[case(SubscriptionRequest::AllDexsClearinghouseState { user: "0x123".to_string() })]
     #[case(SubscriptionRequest::SpotState { user: "0x123".to_string(), is_portfolio_margin: false })]
     #[case(SubscriptionRequest::SpotState { user: "0x123".to_string(), is_portfolio_margin: true })]
     #[case(SubscriptionRequest::Trades { coin: "vntls:vCURSOR".into() })]

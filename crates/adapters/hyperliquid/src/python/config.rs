@@ -160,6 +160,7 @@ impl HyperliquidExecutionClientConfig {
         transport_backend = None,
         scheduled_cancel_timeout_secs = None,
         product_types = None,
+        use_hyperlink = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -183,6 +184,7 @@ impl HyperliquidExecutionClientConfig {
         transport_backend: Option<TransportBackend>,
         scheduled_cancel_timeout_secs: Option<u64>,
         product_types: Option<Vec<crate::common::enums::HyperliquidProductType>>,
+        use_hyperlink: Option<bool>,
     ) -> Self {
         let defaults = Self::default();
         Self {
@@ -210,6 +212,7 @@ impl HyperliquidExecutionClientConfig {
             outcome_settlement_poll_secs: defaults.outcome_settlement_poll_secs,
             scheduled_cancel_timeout_secs,
             product_types: product_types.unwrap_or(defaults.product_types),
+            use_hyperlink: use_hyperlink.unwrap_or(defaults.use_hyperlink),
         }
     }
 

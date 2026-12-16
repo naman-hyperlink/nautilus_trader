@@ -291,6 +291,11 @@ pub struct HyperliquidExecutionClientConfig {
     /// Refreshes every third of the timeout while the execution WebSocket is active.
     /// `None` leaves the venue schedule unchanged. Shutdown stops refreshing without clearing it.
     pub scheduled_cancel_timeout_secs: Option<u64>,
+    /// If true, route execution through the HyperLink prime broker on mainnet.
+    /// Signed actions, private reads, and user streams use HyperLink, while public
+    /// metadata stays on Hyperliquid. The private key is a HyperLink agent key.
+    #[builder(default = false)]
+    pub use_hyperlink: bool,
 }
 
 #[cfg(feature = "python")]
@@ -313,6 +318,7 @@ nautilus_core::impl_pyo3_config_getters!(HyperliquidExecutionClientConfig {
     ws_post_timeout_secs: u64,
     transport_backend: TransportBackend,
     scheduled_cancel_timeout_secs: Option<u64>,
+    use_hyperlink: bool,
 });
 
 impl Default for HyperliquidExecutionClientConfig {

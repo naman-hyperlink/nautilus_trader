@@ -77,8 +77,8 @@ use crate::{
         credential::{Secrets, VaultAddress, credential_env_vars},
         enums::{
             HyperliquidAccountAbstraction, HyperliquidBarInterval, HyperliquidEnvironment,
-            HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidProductType,
-            HyperliquidSide,
+            HyperliquidInfoRequestType, HyperliquidOrderStatus as HyperliquidOrderStatusEnum,
+            HyperliquidProductType, HyperliquidSide,
         },
         parse::{
             bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
@@ -271,6 +271,7 @@ pub struct HyperliquidRawHttpClient {
     info_max_retries: u32,
     info_retry_delay_initial: Duration,
     info_retry_delay_max: Duration,
+    use_hyperlink: bool,
 }
 
 impl HyperliquidRawHttpClient {
@@ -304,6 +305,7 @@ impl HyperliquidRawHttpClient {
             info_max_retries: RATE_LIMIT_INFO_RETRIES_MAX,
             info_retry_delay_initial: RATE_LIMIT_BACKOFF_BASE,
             info_retry_delay_max: RATE_LIMIT_BACKOFF_CAP,
+            use_hyperlink: false,
         })
     }
 
@@ -342,6 +344,7 @@ impl HyperliquidRawHttpClient {
             info_max_retries: RATE_LIMIT_INFO_RETRIES_MAX,
             info_retry_delay_initial: RATE_LIMIT_BACKOFF_BASE,
             info_retry_delay_max: RATE_LIMIT_BACKOFF_CAP,
+            use_hyperlink: false,
         })
     }
 
@@ -683,6 +686,13 @@ impl HyperliquidRawHttpClient {
     }
 
     async fn send_info_request(&self, request: &InfoRequest) -> Result<Value> {
+        // HyperLink keeps perp and spot balances apart, as Hyperliquid's disabled mode does
+        if self.use_hyperlink && request.request_type == HyperliquidInfoRequestType::UserAbstraction
+        {
+            return serde_json::to_value(HyperliquidAccountAbstraction::Disabled)
+                .map_err(Error::Serde);
+        }
+
         let base_w = info_base_weight(request);
         let mut attempt = 0_u32;
 
@@ -742,6 +752,10 @@ impl HyperliquidRawHttpClient {
     }
 
     async fn http_roundtrip_info(&self, request: &InfoRequest) -> Result<HttpResponse> {
+        if self.use_hyperlink && request.is_user_query() {
+            return self.http_roundtrip_hyperlink_query(request).await;
+        }
+
         let url = &self.base_info;
         let body = serde_json::to_value(request).map_err(Error::Serde)?;
         let body_bytes = serde_json::to_string(&body)
@@ -967,6 +981,64 @@ impl HyperliquidRawHttpClient {
         self.info_limiter.snapshot().await
     }
 
+    // HyperLink serves account reads as signed queries on its exchange URL
+    async fn http_roundtrip_hyperlink_query(&self, request: &InfoRequest) -> Result<HttpResponse> {
+        let mut query = serde_json::to_value(request).map_err(Error::Serde)?;
+        if request.request_type == HyperliquidInfoRequestType::HistoricalOrders {
+            query["type"] = Value::from(HYPERLINK_ORDER_HISTORY_QUERY);
+        }
+
+        // Signed on each attempt, as HyperLink accepts a nonce only once
+        let signed = self.sign_l1_payload(query, self.vault_address)?;
+        self.http_roundtrip_exchange(&signed).await
+    }
+
+    /// Signs an L1 payload other than an exchange action, such as a HyperLink query.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if credentials are missing or serialization or signing fails.
+    pub(crate) fn sign_l1_payload<T: serde::Serialize>(
+        &self,
+        payload: T,
+        vault_address: Option<VaultAddress>,
+    ) -> Result<HyperliquidExchangeRequest<T>> {
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| Error::auth("credentials required for signed requests"))?;
+
+        let nonce_manager = self
+            .nonce_manager
+            .as_ref()
+            .ok_or_else(|| Error::auth("nonce manager missing"))?;
+
+        let time_nonce = nonce_manager.next(self.signer_id())?;
+        let payload_bytes = rmp_serde::to_vec_named(&payload)
+            .context("serialize payload with MessagePack")
+            .map_err(|e| Error::bad_request(e.to_string()))?;
+
+        let sig = signer
+            .sign(&SignRequest {
+                action: None,
+                action_bytes: Some(payload_bytes),
+                time_nonce,
+                action_type: HyperliquidActionType::L1,
+                is_testnet: self.is_testnet(),
+                vault_address,
+                expires_after: None,
+            })?
+            .signature;
+
+        let nonce = time_nonce.as_millis() as u64;
+        Ok(match vault_address {
+            Some(vault) => {
+                HyperliquidExchangeRequest::with_vault(payload, nonce, sig, vault.to_string())
+            }
+            None => HyperliquidExchangeRequest::new(payload, nonce, sig),
+        })
+    }
+
     async fn http_roundtrip_exchange<T>(
         &self,
         request: &HyperliquidExchangeRequest<T>,
@@ -995,6 +1067,9 @@ impl HyperliquidRawHttpClient {
         Ok(response)
     }
 }
+
+// HyperLink's name for Hyperliquid's `historicalOrders` query
+const HYPERLINK_ORDER_HISTORY_QUERY: &str = "userHistoricalOrders";
 
 /// Provides a high-level HTTP client for the [Hyperliquid](https://hyperliquid.xyz/) REST API.
 ///
@@ -1167,6 +1242,11 @@ impl HyperliquidHttpClient {
         Arc::get_mut(&mut self.inner)
             .expect("cannot override URL: Arc has multiple references")
             .set_base_exchange_url(url);
+    }
+
+    /// Routes account reads through signed HyperLink queries on the exchange URL.
+    pub(crate) fn set_use_hyperlink(&mut self, value: bool) {
+        Arc::make_mut(&mut self.inner).use_hyperlink = value;
     }
 
     pub(crate) fn set_info_retry_config(
@@ -4929,7 +5009,9 @@ mod tests {
         common::{
             consts::{ASSET_INDEX_INFO_KEY, HYPERLIQUID_VENUE, NAUTILUS_BUILDER_ADDRESS},
             credential::EvmPrivateKey,
-            enums::{HyperliquidEnvironment, HyperliquidProductType},
+            enums::{
+                HyperliquidAccountAbstraction, HyperliquidEnvironment, HyperliquidProductType,
+            },
         },
         http::{
             error::Error,
@@ -6933,5 +7015,121 @@ mod tests {
             Some("Unfilled remainder canceled")
         );
         assert_initializes_order(report);
+    }
+
+    const HYPERLINK_TEST_USER: &str = "0x00000000000000000000000000000000000000ab";
+
+    async fn start_hyperlink_server() -> (
+        SocketAddr,
+        Arc<std::sync::Mutex<Vec<(&'static str, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let info_requests = Arc::clone(&requests);
+        let exchange_requests = Arc::clone(&requests);
+        let router = Router::new()
+            .route(
+                "/info",
+                post(move |body: String| {
+                    info_requests.lock().unwrap().push(("info", body));
+                    async { include_str!("../../test_data/http_meta_perp_sample.json") }
+                }),
+            )
+            .route(
+                "/exchange",
+                post(move |body: String| {
+                    exchange_requests.lock().unwrap().push(("exchange", body));
+                    async { Json(json!([])) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        (addr, requests, server)
+    }
+
+    // ECDSA signing is deterministic, so re-signing the received JSON must reproduce the signature
+    fn assert_signed_over_received_json(body: &str) {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            action: indexmap::IndexMap<String, Value>,
+            nonce: u64,
+            signature: Value,
+        }
+
+        let envelope: Envelope = serde_json::from_str(body).unwrap();
+        let signer =
+            HyperliquidEip712Signer::new(&EvmPrivateKey::new(TEST_PRIVATE_KEY).unwrap()).unwrap();
+        let expected = signer
+            .sign_l1_action(&SignRequest {
+                action: None,
+                action_bytes: Some(rmp_serde::to_vec_named(&envelope.action).unwrap()),
+                time_nonce: TimeNonce::from_millis(i128::from(envelope.nonce)),
+                action_type: HyperliquidActionType::L1,
+                is_testnet: false,
+                vault_address: None,
+                expires_after: None,
+            })
+            .unwrap();
+
+        assert_eq!(envelope.signature["r"], expected.r.expose_secret());
+        assert_eq!(envelope.signature["s"], expected.s.expose_secret());
+        assert_eq!(envelope.signature["v"], expected.v);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_hyperlink_account_reads_are_signed_exchange_queries() {
+        let (addr, requests, server) = start_hyperlink_server().await;
+        let mut client = HyperliquidHttpClient::from_credentials(
+            TEST_PRIVATE_KEY,
+            None,
+            HyperliquidEnvironment::Mainnet,
+            5,
+            None,
+        )
+        .unwrap();
+        client.set_base_info_url(format!("http://{addr}/info"));
+        client.set_base_exchange_url(format!("http://{addr}/exchange"));
+        client.set_use_hyperlink(true);
+
+        let abstraction = client
+            .info_user_abstraction(HYPERLINK_TEST_USER)
+            .await
+            .unwrap();
+        client
+            .info_frontend_open_orders(HYPERLINK_TEST_USER)
+            .await
+            .unwrap();
+        client
+            .info_historical_orders(HYPERLINK_TEST_USER)
+            .await
+            .unwrap();
+        client.info_meta().await.unwrap();
+        server.abort();
+
+        assert_eq!(abstraction, HyperliquidAccountAbstraction::Disabled);
+        let requests = requests.lock().unwrap().clone();
+        let paths: Vec<&str> = requests.iter().map(|(path, _)| *path).collect();
+        assert_eq!(paths, ["exchange", "exchange", "info"]);
+        assert_eq!(requests[2].1, r#"{"type":"meta"}"#);
+
+        let actions: Vec<Value> = requests[..2]
+            .iter()
+            .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap()["action"].clone())
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                json!({"type": "frontendOpenOrders", "user": HYPERLINK_TEST_USER}),
+                json!({"type": "userHistoricalOrders", "user": HYPERLINK_TEST_USER}),
+            ]
+        );
+        for (_, body) in &requests[..2] {
+            assert_signed_over_received_json(body);
+        }
     }
 }

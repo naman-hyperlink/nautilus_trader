@@ -22,6 +22,7 @@ doc-valid-idents = [
   "ECgFp5",
   "FinFeed",
   "FinFeedAPI",
+  "HyperLink",
   "HyperSync",
   "MessagePack",
   "NautilusTrader",

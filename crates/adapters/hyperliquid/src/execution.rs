@@ -72,9 +72,9 @@ use crate::{
     account::resolve_execution_account_address,
     common::{
         consts::{
-            HYPERLIQUID_BUILDER_APPROVAL_DOCS_URL, HYPERLIQUID_BUILDER_FEE_NOT_APPROVED,
-            HYPERLIQUID_POST_ONLY_WOULD_MATCH, HYPERLIQUID_SUPPORTED_ORDER_TYPES,
-            HYPERLIQUID_VENUE,
+            HYPERLINK_EXCHANGE_URL, HYPERLINK_WS_URL, HYPERLIQUID_BUILDER_APPROVAL_DOCS_URL,
+            HYPERLIQUID_BUILDER_FEE_NOT_APPROVED, HYPERLIQUID_POST_ONLY_WOULD_MATCH,
+            HYPERLIQUID_SUPPORTED_ORDER_TYPES, HYPERLIQUID_VENUE,
         },
         credential::Secrets,
         enums::{HyperliquidAccountAbstraction, HyperliquidFillDirection, HyperliquidProductType},
@@ -187,6 +187,14 @@ impl HyperliquidExecutionClient {
 
     fn validate_order_submission(&self, order: &OrderAny) -> anyhow::Result<()> {
         validate_order_for_hyperliquid(order)?;
+
+        // HyperLink holds trigger orders itself, without a venue order ID to track them by
+        let order_type = order.order_type();
+        anyhow::ensure!(
+            !self.config.use_hyperlink
+                || matches!(order_type, OrderType::Market | OrderType::Limit),
+            OrderDeniedReason::UnsupportedOrderType { order_type },
+        );
         anyhow::ensure!(
             self.http_client.allows_instrument(order.instrument_id()),
             "Order outside execution product scope"
@@ -453,11 +461,20 @@ impl HyperliquidExecutionClient {
             http_client.set_base_info_url(url.clone());
         }
 
-        if let Some(url) = &config.base_url_exchange {
-            http_client.set_base_exchange_url(url.clone());
+        let exchange_url = config.base_url_exchange.clone().or_else(|| {
+            config
+                .use_hyperlink
+                .then(|| HYPERLINK_EXCHANGE_URL.to_string())
+        });
+        if let Some(url) = exchange_url {
+            http_client.set_base_exchange_url(url);
         }
+        http_client.set_use_hyperlink(config.use_hyperlink);
 
-        let ws_url = config.base_url_ws.clone();
+        let ws_url = config
+            .base_url_ws
+            .clone()
+            .or_else(|| config.use_hyperlink.then(|| HYPERLINK_WS_URL.to_string()));
         let mut ws_client = HyperliquidWebSocketClient::new(
             ws_url,
             config.environment,
@@ -471,6 +488,10 @@ impl HyperliquidExecutionClient {
             USER_STREAMS_ENDPOINT,
         ));
         ws_client.set_post_timeout(Duration::from_secs(config.ws_post_timeout_secs));
+
+        if config.use_hyperlink {
+            ws_client = ws_client.with_subscription_signer(http_client.inner.as_ref().clone());
+        }
 
         let clock = get_atomic_clock_realtime();
         let emitter = ExecutionEventEmitter::new(
@@ -3047,6 +3068,7 @@ impl HyperliquidExecutionClient {
             .subscribe_account_state(
                 &subscription_address,
                 abstraction == HyperliquidAccountAbstraction::PortfolioMargin,
+                self.config.use_hyperlink,
             )
             .await?;
         log::debug!("Subscribed to Hyperliquid execution updates for {subscription_address}");

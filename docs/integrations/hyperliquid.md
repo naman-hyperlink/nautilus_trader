@@ -2064,6 +2064,59 @@ a vault address set through an environment variable. Signed exchange payloads st
 configured vault address.
 :::
 
+## HyperLink prime broker
+
+[HyperLink](https://docs.hyperlink.xyz) is a prime broker that routes orders into Hyperliquid's order
+book. It serves Hyperliquid's exchange actions, queries, and WebSocket channels with the same
+signing, so the execution client trades through it with `use_hyperlink=True`. Instruments,
+symbology, and the `HYPERLIQUID` venue stay the same, and the Hyperliquid data client still provides
+market data.
+
+With `use_hyperlink` enabled, the execution client:
+
+- Sends signed actions to `https://api.hyperlink.xyz/exchange` and WebSocket traffic to
+  `wss://api.hyperlink.xyz/ws`. `base_url_exchange` and `base_url_ws` still override these URLs.
+- Sends account queries, such as `clearinghouseState`, `frontendOpenOrders`, `orderStatus`, and
+  `userFills`, to the exchange URL with an L1 signature. Public metadata still comes from
+  Hyperliquid's `/info` endpoint.
+- Signs each WebSocket subscription.
+- Reads order history through `userHistoricalOrders`, streams perp account state on
+  `allDexsClearinghouseState`, and treats the account abstraction as `disabled`, where HyperLink
+  has no `historicalOrders`, `clearinghouseState` channel, or `userAbstraction` query.
+
+To set up an account:
+
+1. Create an API key (an agent wallet) in the HyperLink app. Save its private key in your secret manager.
+1. Supply the key as `private_key` or through `HYPERLIQUID_PK`.
+1. Set `account_address` or `HYPERLIQUID_ACCOUNT_ADDRESS` to your HyperLink main account. For a
+   HyperLink sub-account, set `vault_address` to its `subAccountUser` address instead.
+
+```python
+from nautilus_trader.adapters.hyperliquid import HyperliquidExecutionClientConfig
+
+exec_config = HyperliquidExecutionClientConfig(
+    account_address="<hyperlink_main_account_address>",
+    use_hyperlink=True,
+)
+```
+
+:::warning
+HyperLink streams an agent key's own empty account when subscriptions target the agent address.
+Set `account_address` when the private key is an agent key, or orders and fills will not stream.
+:::
+
+HyperLink differs from Hyperliquid in a few ways:
+
+- **Mainnet only**: HyperLink has no testnet.
+- **Market and limit orders only**: HyperLink holds trigger orders itself, without venue order IDs,
+  so the client denies stop, if-touched, and bracket take-profit or stop-loss orders.
+- **No order modification**: HyperLink requires a new client order ID for each replacement, so it
+  rejects `ModifyOrder`. Cancel and resubmit instead.
+- **No scheduled cancellation**: leave `scheduled_cancel_timeout_secs` unset.
+- **Global client order IDs**: HyperLink requires each `cloid` to be unique across all of its users.
+  The adapter derives the `cloid` from the client order ID, so a collision with another user's order
+  is rejected with `Client order ID already exists.` Use distinctive trader and strategy IDs.
+
 ## Funding rates
 
 Hyperliquid perpetual futures use a fixed 1-hour funding interval. The adapter sets
@@ -2258,6 +2311,7 @@ with the original request ID when their HTTP request fails or the client shuts d
 | `market_order_slippage_bps`     | `50`              | MARKET and stop-trigger slippage in bps; overridable in `SubmitOrder.params`.                                                              |
 | `outcome_settlement_poll_secs`  | `0`               | Interval (seconds) between HIP-4 `outcomeMeta` polls (Rust only). Disabled because venue fills cover settlement.                           |
 | `scheduled_cancel_timeout_secs` | `None`            | Account-wide timeout in seconds, at least 15; refreshes every third of the timeout. See [Scheduled cancellation](#scheduled-cancellation). |
+| `use_hyperlink`                 | `False`           | Route execution through the HyperLink prime broker on mainnet. See [HyperLink prime broker](#hyperlink-prime-broker).                      |
 | `proxy_url`                     | `None`            | Optional HTTP and WebSocket proxy.                                                                                                         |
 | `transport_backend`             | `Sockudo`         | WebSocket transport backend.                                                                                                               |
 
